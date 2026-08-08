@@ -246,19 +246,20 @@ class SkillService:
             raise
 
     async def bootstrap_skill_library(self) -> None:
-        if not self.skill_root.exists():
-            return
-
         parsed_documents: list[tuple[Path, SkillMarkdownDocument, str]] = []
-        for skill_path in sorted(self.skill_root.glob("*/skill.md")):
-            document = parse_skill_markdown(skill_path.read_text(encoding="utf-8"))
-            skill_md = render_skill_markdown(document)
-            parsed_documents.append((skill_path, document, skill_md))
+        if self.skill_root.exists():
+            for skill_path in sorted(self.skill_root.glob("*/skill.md")):
+                document = parse_skill_markdown(skill_path.read_text(encoding="utf-8"))
+                skill_md = render_skill_markdown(document)
+                parsed_documents.append((skill_path, document, skill_md))
 
         seen_names: set[str] = set()
+        seen_slugs: set[str] = set()
         for _, document, _ in parsed_documents:
-            if document.name in seen_names:
+            document_slug = normalize_skill_name(document.name)
+            if document_slug in seen_slugs:
                 raise SkillMarkdownError(f"duplicate skill name in library: {document.name}")
+            seen_slugs.add(document_slug)
             seen_names.add(document.name)
 
         for skill_path, document, _ in parsed_documents:

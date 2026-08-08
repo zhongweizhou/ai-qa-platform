@@ -7,7 +7,12 @@ from uuid import UUID, uuid4
 import pytest
 
 from backend.app.schemas.skills import SkillCreate, SkillUpdate
-from backend.app.services.skill_service import SkillMarkdownError, SkillNotFoundError, SkillService
+from backend.app.services.skill_service import (
+    SkillAlreadyExistsError,
+    SkillMarkdownError,
+    SkillNotFoundError,
+    SkillService,
+)
 
 
 @dataclass(slots=True)
@@ -309,6 +314,33 @@ Use this skill for new payment checks.
     assert "Use this skill for new payment checks." in skill_path.read_text(encoding="utf-8")
 
 
+def test_skill_service_rejects_duplicate_create(tmp_path: Path):
+    service = build_service(tmp_path)
+    payload = SkillCreate(
+        name="payment",
+        description="Payment rules",
+        domain="payment",
+        skill_md="""---
+name: payment
+description: Payment rules
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill for payment checks.
+""",
+        version="1.0",
+    )
+
+    asyncio.run(service.create_skill(payload))
+
+    with pytest.raises(SkillAlreadyExistsError):
+        asyncio.run(service.create_skill(payload))
+
+
 def test_skill_service_uses_markdown_metadata_when_update_includes_skill_md(tmp_path: Path):
     skill = FakeSkill(
         id=uuid4(),
@@ -365,6 +397,20 @@ Use this skill for new payment checks.
     assert "Use this skill for new payment checks." in skill_path.read_text(encoding="utf-8")
 
 
+def test_skill_service_raises_for_missing_skill_operations(tmp_path: Path):
+    service = build_service(tmp_path)
+    missing_id = uuid4()
+
+    with pytest.raises(SkillNotFoundError):
+        asyncio.run(service.get_skill(missing_id))
+
+    with pytest.raises(SkillNotFoundError):
+        asyncio.run(service.update_skill(missing_id, SkillUpdate(description="Missing")))
+
+    with pytest.raises(SkillNotFoundError):
+        asyncio.run(service.delete_skill(missing_id))
+
+
 def test_skill_service_lists_newest_first(tmp_path: Path):
     older = FakeSkill(
         id=uuid4(),
@@ -391,6 +437,35 @@ def test_skill_service_lists_newest_first(tmp_path: Path):
     skills = asyncio.run(service.list_skills())
 
     assert [skill.name for skill in skills] == ["refund", "order"]
+
+
+def test_skill_service_bootstrap_deletes_stale_rows_when_root_is_absent(tmp_path: Path):
+    orphan = FakeSkill(
+        id=uuid4(),
+        name="orphan",
+        description="Orphan skill",
+        domain="ops",
+        skill_md="""---
+name: orphan
+description: Orphan skill
+domain: ops
+version: 1.0
+status: active
+---
+
+# Orphan
+""",
+        version="1.0",
+        status="active",
+    )
+    repository = FakeSkillRepository([orphan])
+    service = build_service(tmp_path, repository)
+
+    assert not service.skill_root.exists()
+
+    asyncio.run(service.bootstrap_skill_library())
+
+    assert repository.items == {}
 
 
 def test_skill_service_bootstrap_deletes_stale_rows(tmp_path: Path):
