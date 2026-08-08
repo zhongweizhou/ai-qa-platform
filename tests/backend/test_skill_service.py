@@ -464,6 +464,36 @@ Use this skill for new payment checks.
     assert "Use this skill for new payment checks." in skill_path.read_text(encoding="utf-8")
 
 
+def test_skill_service_rejects_create_name_mismatch(tmp_path: Path):
+    service = build_service(tmp_path)
+
+    with pytest.raises(SkillMarkdownError, match="name must match"):
+        asyncio.run(
+            service.create_skill(
+                SkillCreate(
+                    name="payment",
+                    description="Payment rules",
+                    domain="payment",
+                    skill_md="""---
+name: refund
+description: Refund rules
+domain: refund
+version: 1.0
+status: active
+---
+
+# Refund
+
+Use this skill for refund checks.
+""",
+                    version="1.0",
+                ),
+            ),
+        )
+
+    assert not (tmp_path / "skills" / "payment" / "skill.md").exists()
+
+
 def test_skill_service_rejects_duplicate_create(tmp_path: Path):
     service = build_service(tmp_path)
     payload = SkillCreate(
@@ -586,6 +616,53 @@ Use this skill for new payment checks.
     assert "Use this skill for new payment checks." in skill_path.read_text(encoding="utf-8")
 
 
+def test_skill_service_rejects_update_name_mismatch(tmp_path: Path):
+    skill = FakeSkill(
+        id=uuid4(),
+        name="payment",
+        description="Old payment rules",
+        domain="payment",
+        skill_md="""---
+name: payment
+description: Old payment rules
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill for legacy payment checks.
+""",
+        version="1.0",
+        status="active",
+    )
+    service = build_service(tmp_path, FakeSkillRepository([skill]))
+
+    with pytest.raises(SkillMarkdownError, match="name must match"):
+        asyncio.run(
+            service.update_skill(
+                skill.id,
+                SkillUpdate(
+                    skill_md="""---
+name: refund
+description: Refund rules
+domain: refund
+version: 1.0
+status: active
+---
+
+# Refund
+
+Use this skill for refund checks.
+""",
+                ),
+            ),
+        )
+
+    assert not (tmp_path / "skills" / "payment" / "skill.md").exists()
+
+
 def test_skill_service_raises_for_missing_skill_operations(tmp_path: Path):
     service = build_service(tmp_path)
     missing_id = uuid4()
@@ -685,6 +762,76 @@ status: active
     assert repository.items == {}
 
 
+def test_skill_service_bootstrap_creates_and_updates_file_backed_rows(tmp_path: Path):
+    stale_payment = FakeSkill(
+        id=uuid4(),
+        name="payment",
+        description="Old payment rules",
+        domain="legacy",
+        skill_md="""---
+name: payment
+description: Old payment rules
+domain: legacy
+version: 0.1
+status: inactive
+---
+
+# Payment
+
+Old content.
+""",
+        version="0.1",
+        status="inactive",
+    )
+    repository = FakeSkillRepository([stale_payment])
+    service = build_service(tmp_path, repository)
+
+    payment_dir = service.skill_root / "payment"
+    refund_dir = service.skill_root / "refund"
+    payment_dir.mkdir(parents=True, exist_ok=True)
+    refund_dir.mkdir(parents=True, exist_ok=True)
+    payment_dir.joinpath("skill.md").write_text(
+        """---
+name: payment
+description: Updated payment rules
+domain: payment
+version: 2.0
+status: active
+---
+
+# Payment
+
+Use this skill for payment checks.
+""",
+        encoding="utf-8",
+    )
+    refund_dir.joinpath("skill.md").write_text(
+        """---
+name: refund
+description: Refund rules
+domain: refund
+version: 1.0
+status: active
+---
+
+# Refund
+
+Use this skill for refund checks.
+""",
+        encoding="utf-8",
+    )
+
+    asyncio.run(service.bootstrap_skill_library())
+
+    skills_by_name = {skill.name: skill for skill in repository.items.values()}
+    assert set(skills_by_name) == {"payment", "refund"}
+    assert skills_by_name["payment"].description == "Updated payment rules"
+    assert skills_by_name["payment"].domain == "payment"
+    assert skills_by_name["payment"].version == "2.0"
+    assert "payment checks" in skills_by_name["payment"].skill_md
+    assert skills_by_name["refund"].description == "Refund rules"
+
+
 def test_skill_service_bootstrap_rejects_duplicate_skill_names(tmp_path: Path):
     skill_root = tmp_path / "skills"
     payment_dir = skill_root / "payment"
@@ -714,6 +861,45 @@ status: active
 ---
 
 # Refund
+""",
+        encoding="utf-8",
+    )
+
+    service = build_service(tmp_path)
+
+    with pytest.raises(SkillMarkdownError, match="duplicate skill name"):
+        asyncio.run(service.bootstrap_skill_library())
+
+
+def test_skill_service_bootstrap_rejects_normalized_name_collisions(tmp_path: Path):
+    skill_root = tmp_path / "skills"
+    payment_dir = skill_root / "payment-rules"
+    payment_variant_dir = skill_root / "payment-rules-"
+    payment_dir.mkdir(parents=True, exist_ok=True)
+    payment_variant_dir.mkdir(parents=True, exist_ok=True)
+    payment_dir.joinpath("skill.md").write_text(
+        """---
+name: Payment Rules
+description: Payment skill
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+""",
+        encoding="utf-8",
+    )
+    payment_variant_dir.joinpath("skill.md").write_text(
+        """---
+name: payment rules
+description: Duplicate payment skill
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment Duplicate
 """,
         encoding="utf-8",
     )
