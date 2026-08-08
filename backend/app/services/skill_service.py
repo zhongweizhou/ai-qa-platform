@@ -10,8 +10,6 @@ from tempfile import NamedTemporaryFile
 from typing import ClassVar
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
-
 from backend.app.models.skills import Skill
 from backend.app.repositories.skills import SkillRepository
 from backend.app.schemas.skills import SkillCreate, SkillRead, SkillUpdate
@@ -161,7 +159,7 @@ class SkillService:
             pass
 
     async def _find_by_name(self, name: str) -> Skill | None:
-        skills = await self.skills.list(select(Skill).where(Skill.name == name))
+        skills = await self.skills.list()
         return next((skill for skill in skills if skill.name == name), None)
 
     async def _refresh_or_get_committed(self, skill: Skill) -> Skill:
@@ -202,8 +200,9 @@ class SkillService:
         )
 
     async def list_skills(self) -> list[SkillRead]:
-        skills = await self.skills.list(select(Skill).order_by(Skill.created_at.desc()))
-        return [self._build_read(skill) for skill in skills]
+        skills = await self.skills.list()
+        newest_first = sorted(skills, key=lambda skill: skill.created_at, reverse=True)
+        return [self._build_read(skill) for skill in newest_first]
 
     async def get_skill(self, skill_id: UUID) -> SkillRead:
         skill = await self.skills.get(skill_id)
@@ -345,7 +344,7 @@ class SkillService:
             if normalize_skill_name(document.name) != skill_path.parent.name:
                 raise SkillMarkdownError("skill folder name must match normalized skill name")
 
-        existing_skills = await self.skills.list(select(Skill))
+        existing_skills = await self.skills.list()
         existing_by_name = {skill.name: skill for skill in existing_skills}
 
         for _, document, skill_md in parsed_documents:

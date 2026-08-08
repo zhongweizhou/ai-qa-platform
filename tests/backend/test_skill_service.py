@@ -81,6 +81,8 @@ class FakeSkillRepository:
         self.max_active_lists = 0
 
     async def list(self, statement=None):
+        if statement is not None:
+            raise TypeError("FakeSkillRepository.list does not accept SQLAlchemy statements")
         self.active_lists += 1
         self.max_active_lists = max(self.max_active_lists, self.active_lists)
         try:
