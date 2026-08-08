@@ -130,6 +130,62 @@ Use this skill for payment regressions.
     assert asyncio.run(service.list_skills()) == []
 
 
+def test_skill_service_uses_markdown_metadata_when_update_includes_skill_md(tmp_path: Path):
+    skill = FakeSkill(
+        id=uuid4(),
+        name="payment",
+        description="Old payment rules",
+        domain="payment",
+        skill_md="""---
+name: payment
+description: Old payment rules
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill for legacy payment checks.
+""",
+        version="1.0",
+        status="active",
+    )
+    service = build_service(tmp_path, FakeSkillRepository([skill]))
+
+    updated = asyncio.run(
+        service.update_skill(
+            skill.id,
+            SkillUpdate(
+                description="Request-only description",
+                domain="request-domain",
+                skill_md="""---
+name: payment
+description: Updated payment rules from markdown
+domain: payment
+version: 2.0
+status: archived
+---
+
+# Payment
+
+Use this skill for new payment checks.
+""",
+                version="9.9",
+                status="inactive",
+            ),
+        ),
+    )
+
+    assert updated.description == "Updated payment rules from markdown"
+    assert updated.domain == "payment"
+    assert updated.version == "2.0"
+    assert updated.status == "archived"
+
+    skill_path = tmp_path / "skills" / "payment" / "skill.md"
+    assert "Use this skill for new payment checks." in skill_path.read_text(encoding="utf-8")
+
+
 def test_skill_service_lists_newest_first(tmp_path: Path):
     older = FakeSkill(
         id=uuid4(),

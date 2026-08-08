@@ -57,12 +57,13 @@ class SkillService:
 
     @staticmethod
     def _document_from_update(skill: Skill, payload: SkillUpdate) -> SkillMarkdownDocument:
-        base = parse_skill_markdown(skill.skill_md)
         if payload.skill_md is not None:
             parsed = parse_skill_markdown(payload.skill_md)
             if parsed.name != skill.name:
                 raise SkillMarkdownError("skill markdown name must match existing skill")
-            base = parsed
+            return parsed
+
+        base = parse_skill_markdown(skill.skill_md)
         return SkillMarkdownDocument(
             name=skill.name,
             description=payload.description if payload.description is not None else base.description,
