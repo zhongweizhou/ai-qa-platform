@@ -46,14 +46,7 @@ class SkillService:
         parsed = parse_skill_markdown(payload.skill_md)
         if parsed.name != payload.name:
             raise SkillMarkdownError("skill markdown name must match payload name")
-        return SkillMarkdownDocument(
-            name=payload.name,
-            description=payload.description if payload.description is not None else parsed.description,
-            domain=payload.domain if payload.domain is not None else parsed.domain,
-            version=payload.version if payload.version is not None else parsed.version,
-            status=parsed.status,
-            body=parsed.body,
-        )
+        return parsed
 
     @staticmethod
     def _document_from_update(skill: Skill, payload: SkillUpdate) -> SkillMarkdownDocument:
