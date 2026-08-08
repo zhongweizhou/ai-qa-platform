@@ -70,14 +70,30 @@ class FakeSkillRepository:
         *,
         fail_commits: int = 0,
         fail_refreshes: int = 0,
+        fail_gets: int = 0,
+        list_delay: float = 0,
     ) -> None:
         self.items = {skill.id: skill for skill in (skills or [])}
         self.session = FakeSession(self, fail_commits=fail_commits, fail_refreshes=fail_refreshes)
+        self.fail_gets = fail_gets
+        self.list_delay = list_delay
+        self.active_lists = 0
+        self.max_active_lists = 0
 
     async def list(self, statement=None):
-        return sorted(self.items.values(), key=lambda skill: skill.created_at, reverse=True)
+        self.active_lists += 1
+        self.max_active_lists = max(self.max_active_lists, self.active_lists)
+        try:
+            if self.list_delay:
+                await asyncio.sleep(self.list_delay)
+            return sorted(self.items.values(), key=lambda skill: skill.created_at, reverse=True)
+        finally:
+            self.active_lists -= 1
 
     async def get(self, object_id):
+        if self.fail_gets:
+            self.fail_gets -= 1
+            raise RuntimeError("database get failed")
         return self.items.get(object_id)
 
     async def add(self, instance):
@@ -193,8 +209,7 @@ Use this skill when validating payment creation.
     skill_path = tmp_path / "skills" / "payment" / "skill.md"
     skill_dir = tmp_path / "skills" / "payment"
     assert not skill_path.exists()
-    assert skill_dir.exists()
-    assert list(skill_dir.iterdir()) == []
+    assert not skill_dir.exists()
 
 
 def test_skill_service_preserves_staged_update_file_on_commit_failure(tmp_path: Path):
@@ -224,6 +239,7 @@ Use this skill for legacy payment checks.
     skill_path = tmp_path / "skills" / "payment" / "skill.md"
     skill_path.parent.mkdir(parents=True, exist_ok=True)
     skill_path.write_text(skill.skill_md, encoding="utf-8")
+    old_skill_md = skill.skill_md
 
     with pytest.raises(RuntimeError, match="database commit failed"):
         asyncio.run(
@@ -250,7 +266,8 @@ Use this skill for payment regressions.
             ),
         )
 
-    assert skill_path.read_text(encoding="utf-8") == skill.skill_md
+    assert skill_path.read_text(encoding="utf-8") == old_skill_md
+    assert skill.skill_md == old_skill_md
     assert sorted(path.name for path in skill_path.parent.iterdir()) == ["skill.md"]
 
 
@@ -320,6 +337,39 @@ Use this skill when validating payment creation.
     assert skill_path.exists()
     assert created.name == "payment"
     assert created.description == "Baseline QA rules for payment flows."
+
+
+def test_skill_service_survives_create_refresh_and_fallback_get_failure(tmp_path: Path):
+    repository = FakeSkillRepository(fail_refreshes=1, fail_gets=1)
+    service = build_service(tmp_path, repository)
+
+    created = asyncio.run(
+        service.create_skill(
+            SkillCreate(
+                name="payment",
+                description="Baseline QA rules for payment flows.",
+                domain="payment",
+                skill_md="""---
+name: payment
+description: Baseline QA rules for payment flows.
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill when validating payment creation.
+""",
+                version="1.0",
+            ),
+        ),
+    )
+
+    skill_path = tmp_path / "skills" / "payment" / "skill.md"
+    assert skill_path.exists()
+    assert created.name == "payment"
+    assert created.id in repository.items
 
 
 def test_skill_service_survives_update_refresh_failure(tmp_path: Path):
@@ -439,6 +489,45 @@ Use this skill for payment checks.
 
     with pytest.raises(SkillAlreadyExistsError):
         asyncio.run(service.create_skill(payload))
+
+
+def test_skill_service_serializes_concurrent_same_name_create(tmp_path: Path):
+    repository = FakeSkillRepository(list_delay=0.01)
+    service = build_service(tmp_path, repository)
+    payload = SkillCreate(
+        name="payment",
+        description="Payment rules",
+        domain="payment",
+        skill_md="""---
+name: payment
+description: Payment rules
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill for payment checks.
+""",
+        version="1.0",
+    )
+
+    async def create_twice():
+        return await asyncio.gather(
+            service.create_skill(payload),
+            service.create_skill(payload),
+            return_exceptions=True,
+        )
+
+    results = asyncio.run(create_twice())
+
+    created = [result for result in results if not isinstance(result, Exception)]
+    failures = [result for result in results if isinstance(result, SkillAlreadyExistsError)]
+    assert len(created) == 1
+    assert len(failures) == 1
+    assert repository.max_active_lists == 1
+    assert (tmp_path / "skills" / "payment" / "skill.md").exists()
 
 
 def test_skill_service_uses_markdown_metadata_when_update_includes_skill_md(tmp_path: Path):
