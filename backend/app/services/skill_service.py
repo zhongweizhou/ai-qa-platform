@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from uuid import UUID, uuid4
 from tempfile import NamedTemporaryFile
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
@@ -36,8 +36,40 @@ class SkillService:
     def _build_read(skill: Skill) -> SkillRead:
         return SkillRead.model_validate(skill)
 
+    @staticmethod
+    def _copy_skill(skill: Skill) -> Skill:
+        return Skill(
+            id=skill.id,
+            name=skill.name,
+            description=skill.description,
+            domain=skill.domain,
+            skill_md=skill.skill_md,
+            version=skill.version,
+            status=skill.status,
+            created_at=skill.created_at,
+            updated_at=skill.updated_at,
+        )
+
     def _skill_path(self, name: str) -> Path:
         return self.skill_root / normalize_skill_name(name) / "skill.md"
+
+    @staticmethod
+    def _capture_skill_state(skill: Skill) -> dict[str, str | None]:
+        return {
+            "description": skill.description,
+            "domain": skill.domain,
+            "skill_md": skill.skill_md,
+            "version": skill.version,
+            "status": skill.status,
+        }
+
+    @staticmethod
+    def _restore_skill_state(skill: Skill, state: dict[str, str | None]) -> None:
+        skill.description = state["description"]
+        skill.domain = state["domain"]
+        skill.skill_md = state["skill_md"]  # type: ignore[assignment]
+        skill.version = state["version"]  # type: ignore[assignment]
+        skill.status = state["status"]  # type: ignore[assignment]
 
     @staticmethod
     def _write_staged_skill_file(final_path: Path, content: str) -> Path:
@@ -69,16 +101,6 @@ class SkillService:
         except FileNotFoundError:
             return
         tombstone.unlink(missing_ok=True)
-
-    @staticmethod
-    async def _rollback_session(session) -> None:
-        rollback = getattr(session, "rollback", None)
-        if rollback is None:
-            return
-        try:
-            await rollback()
-        except Exception:
-            pass
 
     async def _find_by_name(self, name: str) -> Skill | None:
         skills = await self.skills.list(select(Skill).where(Skill.name == name))
@@ -142,11 +164,23 @@ class SkillService:
             await self.skills.add(skill)
             await self.skills.session.commit()
             await self.skills.session.refresh(skill)
-            self._install_staged_skill_file(staged_path, skill_path)
         except Exception:
-            await self._rollback_session(self.skills.session)
             staged_path.unlink(missing_ok=True)
             raise
+
+        try:
+            if skill_path.exists():
+                raise SkillAlreadyExistsError(document.name)
+            self._install_staged_skill_file(staged_path, skill_path)
+        except Exception as error:
+            try:
+                await self.skills.session.delete(skill)
+                await self.skills.session.commit()
+            except Exception:
+                pass
+            finally:
+                staged_path.unlink(missing_ok=True)
+            raise error
 
         return self._build_read(skill)
 
@@ -155,11 +189,7 @@ class SkillService:
         if skill is None:
             raise SkillNotFoundError(skill_id)
 
-        previous_skill_md = skill.skill_md
-        previous_description = skill.description
-        previous_domain = skill.domain
-        previous_version = skill.version
-        previous_status = skill.status
+        previous_state = self._capture_skill_state(skill)
 
         document = self._document_from_update(skill, payload)
         skill_md = render_skill_markdown(document)
@@ -175,16 +205,22 @@ class SkillService:
         try:
             await self.skills.session.commit()
             await self.skills.session.refresh(skill)
-            self._install_staged_skill_file(staged_path, skill_path)
         except Exception:
-            await self._rollback_session(self.skills.session)
-            skill.description = previous_description
-            skill.domain = previous_domain
-            skill.skill_md = previous_skill_md
-            skill.version = previous_version
-            skill.status = previous_status
+            self._restore_skill_state(skill, previous_state)
             staged_path.unlink(missing_ok=True)
             raise
+
+        try:
+            self._install_staged_skill_file(staged_path, skill_path)
+        except Exception as error:
+            self._restore_skill_state(skill, previous_state)
+            try:
+                await self.skills.session.commit()
+            except Exception:
+                pass
+            finally:
+                staged_path.unlink(missing_ok=True)
+            raise error
 
         return self._build_read(skill)
 
@@ -194,41 +230,46 @@ class SkillService:
             raise SkillNotFoundError(skill_id)
 
         skill_path = self._skill_path(skill.name)
+        skill_copy = self._copy_skill(skill)
         try:
             await self.skills.session.delete(skill)
             await self.skills.session.commit()
         except Exception:
-            await self._rollback_session(self.skills.session)
             raise
-        self._remove_skill_file(skill_path)
+
+        try:
+            self._remove_skill_file(skill_path)
+        except Exception:
+            if skill_path.exists():
+                await self.skills.add(skill_copy)
+                await self.skills.session.commit()
+            raise
 
     async def bootstrap_skill_library(self) -> None:
         if not self.skill_root.exists():
             return
 
-        existing_skills = await self.skills.list(select(Skill))
-        existing_by_name = {skill.name: skill for skill in existing_skills}
-        parsed_documents: dict[str, tuple[SkillMarkdownDocument, Path, str]] = {}
-        seen_slugs: set[str] = set()
-
+        parsed_documents: list[tuple[Path, SkillMarkdownDocument, str]] = []
         for skill_path in sorted(self.skill_root.glob("*/skill.md")):
             document = parse_skill_markdown(skill_path.read_text(encoding="utf-8"))
-            folder_name = skill_path.parent.name
-            folder_slug = normalize_skill_name(folder_name)
-            document_slug = normalize_skill_name(document.name)
-            if folder_slug != document_slug:
-                raise SkillMarkdownError("skill folder name must match skill name")
-            if document_slug in seen_slugs:
-                raise SkillMarkdownError(f"duplicate skill name in library: {document.name}")
             skill_md = render_skill_markdown(document)
-            parsed_documents[document.name] = (document, skill_path, skill_md)
-            seen_slugs.add(document_slug)
+            parsed_documents.append((skill_path, document, skill_md))
 
-        dirty_skills: list[Skill] = []
         seen_names: set[str] = set()
+        for _, document, _ in parsed_documents:
+            if document.name in seen_names:
+                raise SkillMarkdownError(f"duplicate skill name in library: {document.name}")
+            seen_names.add(document.name)
 
-        for name, (document, _skill_path, skill_md) in parsed_documents.items():
-            skill = existing_by_name.get(name)
+        for skill_path, document, _ in parsed_documents:
+            if normalize_skill_name(document.name) != skill_path.parent.name:
+                raise SkillMarkdownError("skill folder name must match normalized skill name")
+
+        existing_skills = await self.skills.list(select(Skill))
+        existing_by_name = {skill.name: skill for skill in existing_skills}
+
+        for _, document, skill_md in parsed_documents:
+            skill = existing_by_name.get(document.name)
             if skill is None:
                 skill = Skill(
                     name=document.name,
@@ -246,17 +287,12 @@ class SkillService:
                 skill.skill_md = skill_md
                 skill.version = document.version
                 skill.status = document.status
-            dirty_skills.append(skill)
-            seen_names.add(name)
 
-        stale_skills = [skill for name, skill in existing_by_name.items() if name not in seen_names]
-        for stale_skill in stale_skills:
-            await self.skills.session.delete(stale_skill)
+        for skill in existing_skills:
+            if skill.name not in seen_names:
+                await self.skills.session.delete(skill)
 
-        if dirty_skills or stale_skills:
-            await self.skills.session.commit()
-            for skill in dirty_skills:
-                await self.skills.session.refresh(skill)
+        await self.skills.session.commit()
 
 
 __all__ = [
