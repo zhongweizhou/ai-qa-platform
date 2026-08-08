@@ -72,6 +72,16 @@ class SkillService:
         skill.status = state["status"]  # type: ignore[assignment]
 
     @staticmethod
+    async def _rollback_session(session) -> None:
+        rollback = getattr(session, "rollback", None)
+        if rollback is None:
+            return
+        try:
+            await rollback()
+        except Exception:
+            pass
+
+    @staticmethod
     def _write_staged_skill_file(final_path: Path, content: str) -> Path:
         final_path.parent.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(
@@ -161,28 +171,26 @@ class SkillService:
         )
 
         try:
-            await self.skills.add(skill)
-            await self.skills.session.commit()
-            await self.skills.session.refresh(skill)
-        except Exception:
-            staged_path.unlink(missing_ok=True)
-            raise
-
-        try:
-            if skill_path.exists():
-                raise SkillAlreadyExistsError(document.name)
             self._install_staged_skill_file(staged_path, skill_path)
-        except Exception as error:
             try:
-                await self.skills.session.delete(skill)
+                await self.skills.add(skill)
                 await self.skills.session.commit()
             except Exception:
-                pass
-            finally:
-                staged_path.unlink(missing_ok=True)
-            raise error
-
-        return self._build_read(skill)
+                await self._rollback_session(self.skills.session)
+                try:
+                    skill_path.unlink(missing_ok=True)
+                except Exception as cleanup_error:
+                    raise RuntimeError("failed to roll back created skill file") from cleanup_error
+                raise
+            try:
+                await self.skills.session.refresh(skill)
+            except Exception:
+                refreshed = await self.skills.get(skill.id)
+                if refreshed is not None:
+                    skill = refreshed
+            return self._build_read(skill)
+        finally:
+            staged_path.unlink(missing_ok=True)
 
     async def update_skill(self, skill_id: UUID, payload: SkillUpdate) -> SkillRead:
         skill = await self.skills.get(skill_id)
@@ -195,34 +203,40 @@ class SkillService:
         skill_md = render_skill_markdown(document)
         skill_path = self._skill_path(skill.name)
         staged_path = self._write_staged_skill_file(skill_path, skill_md)
-
-        skill.description = document.description
-        skill.domain = document.domain
-        skill.skill_md = skill_md
-        skill.version = document.version
-        skill.status = document.status
-
-        try:
-            await self.skills.session.commit()
-            await self.skills.session.refresh(skill)
-        except Exception:
-            self._restore_skill_state(skill, previous_state)
-            staged_path.unlink(missing_ok=True)
-            raise
+        previous_text = skill_path.read_text(encoding="utf-8") if skill_path.exists() else None
 
         try:
             self._install_staged_skill_file(staged_path, skill_path)
-        except Exception as error:
-            self._restore_skill_state(skill, previous_state)
+
+            skill.description = document.description
+            skill.domain = document.domain
+            skill.skill_md = skill_md
+            skill.version = document.version
+            skill.status = document.status
+
             try:
                 await self.skills.session.commit()
             except Exception:
-                pass
-            finally:
-                staged_path.unlink(missing_ok=True)
-            raise error
+                await self._rollback_session(self.skills.session)
+                self._restore_skill_state(skill, previous_state)
+                try:
+                    if previous_text is None:
+                        skill_path.unlink(missing_ok=True)
+                    else:
+                        skill_path.write_text(previous_text, encoding="utf-8")
+                except Exception as cleanup_error:
+                    raise RuntimeError("failed to roll back updated skill file") from cleanup_error
+                raise
 
-        return self._build_read(skill)
+            try:
+                await self.skills.session.refresh(skill)
+            except Exception:
+                refreshed = await self.skills.get(skill.id)
+                if refreshed is not None:
+                    skill = refreshed
+            return self._build_read(skill)
+        finally:
+            staged_path.unlink(missing_ok=True)
 
     async def delete_skill(self, skill_id: UUID) -> None:
         skill = await self.skills.get(skill_id)
@@ -235,15 +249,19 @@ class SkillService:
             await self.skills.session.delete(skill)
             await self.skills.session.commit()
         except Exception:
+            await self._rollback_session(self.skills.session)
             raise
 
         try:
             self._remove_skill_file(skill_path)
-        except Exception:
+        except Exception as cleanup_error:
             if skill_path.exists():
-                await self.skills.add(skill_copy)
-                await self.skills.session.commit()
-            raise
+                try:
+                    await self.skills.add(skill_copy)
+                    await self.skills.session.commit()
+                except Exception as restore_error:
+                    raise RuntimeError("failed to restore deleted skill row") from restore_error
+            raise cleanup_error
 
     async def bootstrap_skill_library(self) -> None:
         parsed_documents: list[tuple[Path, SkillMarkdownDocument, str]] = []

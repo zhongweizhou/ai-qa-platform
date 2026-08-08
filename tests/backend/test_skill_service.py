@@ -29,10 +29,11 @@ class FakeSkill:
 
 
 class FakeSession:
-    def __init__(self, repository, *, fail_commits: int = 0) -> None:
+    def __init__(self, repository, *, fail_commits: int = 0, fail_refreshes: int = 0) -> None:
         self.repository = repository
         self.commits = 0
         self.fail_commits = fail_commits
+        self.fail_refreshes = fail_refreshes
         self.pending_adds: list[FakeSkill] = []
         self.pending_deletes: list[FakeSkill] = []
 
@@ -52,6 +53,9 @@ class FakeSession:
         self.commits += 1
 
     async def refresh(self, instance):
+        if self.fail_refreshes:
+            self.fail_refreshes -= 1
+            raise RuntimeError("database refresh failed")
         if instance.id in self.repository.items:
             instance.updated_at = datetime(2026, 8, 8, 10, 0, tzinfo=UTC)
 
@@ -60,9 +64,15 @@ class FakeSession:
 
 
 class FakeSkillRepository:
-    def __init__(self, skills: list[FakeSkill] | None = None, *, fail_commits: int = 0) -> None:
+    def __init__(
+        self,
+        skills: list[FakeSkill] | None = None,
+        *,
+        fail_commits: int = 0,
+        fail_refreshes: int = 0,
+    ) -> None:
         self.items = {skill.id: skill for skill in (skills or [])}
-        self.session = FakeSession(self, fail_commits=fail_commits)
+        self.session = FakeSession(self, fail_commits=fail_commits, fail_refreshes=fail_refreshes)
 
     async def list(self, statement=None):
         return sorted(self.items.values(), key=lambda skill: skill.created_at, reverse=True)
@@ -277,6 +287,96 @@ Use this skill for legacy payment checks.
 
     assert skill_path.exists()
     assert skill_path.read_text(encoding="utf-8") == skill.skill_md
+
+
+def test_skill_service_survives_create_refresh_failure(tmp_path: Path):
+    repository = FakeSkillRepository(fail_refreshes=1)
+    service = build_service(tmp_path, repository)
+
+    created = asyncio.run(
+        service.create_skill(
+            SkillCreate(
+                name="payment",
+                description="Baseline QA rules for payment flows.",
+                domain="payment",
+                skill_md="""---
+name: payment
+description: Baseline QA rules for payment flows.
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill when validating payment creation.
+""",
+                version="1.0",
+            ),
+        ),
+    )
+
+    skill_path = tmp_path / "skills" / "payment" / "skill.md"
+    assert skill_path.exists()
+    assert created.name == "payment"
+    assert created.description == "Baseline QA rules for payment flows."
+
+
+def test_skill_service_survives_update_refresh_failure(tmp_path: Path):
+    skill = FakeSkill(
+        id=uuid4(),
+        name="payment",
+        description="Old payment rules",
+        domain="payment",
+        skill_md="""---
+name: payment
+description: Old payment rules
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill for legacy payment checks.
+""",
+        version="1.0",
+        status="active",
+    )
+    repository = FakeSkillRepository([skill], fail_refreshes=1)
+    service = build_service(tmp_path, repository)
+
+    skill_path = tmp_path / "skills" / "payment" / "skill.md"
+    skill_path.parent.mkdir(parents=True, exist_ok=True)
+    skill_path.write_text(skill.skill_md, encoding="utf-8")
+
+    updated = asyncio.run(
+        service.update_skill(
+            skill.id,
+            SkillUpdate(
+                description="Updated payment rules.",
+                domain="payment",
+                skill_md="""---
+name: payment
+description: Updated payment rules.
+domain: payment
+version: 1.0
+status: archived
+---
+
+# Payment
+
+Use this skill for payment regressions.
+""",
+                version="1.0",
+                status="archived",
+            ),
+        ),
+    )
+
+    assert updated.description == "Updated payment rules."
+    assert updated.status == "archived"
+    assert "payment regressions" in skill_path.read_text(encoding="utf-8")
 
 
 def test_skill_service_uses_markdown_metadata_when_create_includes_skill_md(tmp_path: Path):
