@@ -4,8 +4,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
+import pytest
+
 from backend.app.schemas.skills import SkillCreate, SkillUpdate
-from backend.app.services.skill_service import SkillNotFoundError, SkillService
+from backend.app.services.skill_service import SkillMarkdownError, SkillNotFoundError, SkillService
 
 
 @dataclass(slots=True)
@@ -22,24 +24,40 @@ class FakeSkill:
 
 
 class FakeSession:
-    def __init__(self, repository) -> None:
+    def __init__(self, repository, *, fail_commits: int = 0) -> None:
         self.repository = repository
         self.commits = 0
+        self.fail_commits = fail_commits
+        self.pending_adds: list[FakeSkill] = []
+        self.pending_deletes: list[FakeSkill] = []
 
     async def commit(self):
+        if self.fail_commits:
+            self.fail_commits -= 1
+            self.pending_adds.clear()
+            self.pending_deletes.clear()
+            raise RuntimeError("database commit failed")
+
+        for instance in self.pending_adds:
+            self.repository.items[instance.id] = instance
+        for instance in self.pending_deletes:
+            self.repository.items.pop(instance.id, None)
+        self.pending_adds.clear()
+        self.pending_deletes.clear()
         self.commits += 1
 
     async def refresh(self, instance):
-        instance.updated_at = datetime(2026, 8, 8, 10, 0, tzinfo=UTC)
+        if instance.id in self.repository.items:
+            instance.updated_at = datetime(2026, 8, 8, 10, 0, tzinfo=UTC)
 
     async def delete(self, instance):
-        self.repository.items.pop(instance.id, None)
+        self.pending_deletes.append(instance)
 
 
 class FakeSkillRepository:
-    def __init__(self, skills: list[FakeSkill] | None = None) -> None:
+    def __init__(self, skills: list[FakeSkill] | None = None, *, fail_commits: int = 0) -> None:
         self.items = {skill.id: skill for skill in (skills or [])}
-        self.session = FakeSession(self)
+        self.session = FakeSession(self, fail_commits=fail_commits)
 
     async def list(self, statement=None):
         return sorted(self.items.values(), key=lambda skill: skill.created_at, reverse=True)
@@ -54,7 +72,7 @@ class FakeSkillRepository:
             instance.created_at = datetime(2026, 8, 8, 10, 0, tzinfo=UTC)
         if getattr(instance, "updated_at", None) is None:
             instance.updated_at = instance.created_at
-        self.items[instance.id] = instance
+        self.session.pending_adds.append(instance)
         return instance
 
 
@@ -128,6 +146,132 @@ Use this skill for payment regressions.
 
     assert not skill_path.exists()
     assert asyncio.run(service.list_skills()) == []
+
+
+def test_skill_service_cleans_up_staged_create_file_on_commit_failure(tmp_path: Path):
+    service = build_service(tmp_path, FakeSkillRepository(fail_commits=1))
+
+    with pytest.raises(RuntimeError, match="database commit failed"):
+        asyncio.run(
+            service.create_skill(
+                SkillCreate(
+                    name="payment",
+                    description="Baseline QA rules for payment flows.",
+                    domain="payment",
+                    skill_md="""---
+name: payment
+description: Baseline QA rules for payment flows.
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill when validating payment creation.
+""",
+                    version="1.0",
+                ),
+            ),
+        )
+
+    skill_path = tmp_path / "skills" / "payment" / "skill.md"
+    skill_dir = tmp_path / "skills" / "payment"
+    assert not skill_path.exists()
+    assert skill_dir.exists()
+    assert list(skill_dir.iterdir()) == []
+
+
+def test_skill_service_preserves_staged_update_file_on_commit_failure(tmp_path: Path):
+    skill = FakeSkill(
+        id=uuid4(),
+        name="payment",
+        description="Old payment rules",
+        domain="payment",
+        skill_md="""---
+name: payment
+description: Old payment rules
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill for legacy payment checks.
+""",
+        version="1.0",
+        status="active",
+    )
+    repository = FakeSkillRepository([skill], fail_commits=1)
+    service = build_service(tmp_path, repository)
+
+    skill_path = tmp_path / "skills" / "payment" / "skill.md"
+    skill_path.parent.mkdir(parents=True, exist_ok=True)
+    skill_path.write_text(skill.skill_md, encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="database commit failed"):
+        asyncio.run(
+            service.update_skill(
+                skill.id,
+                SkillUpdate(
+                    description="Updated payment rules.",
+                    domain="payment",
+                    skill_md="""---
+name: payment
+description: Updated payment rules.
+domain: payment
+version: 1.0
+status: archived
+---
+
+# Payment
+
+Use this skill for payment regressions.
+""",
+                    version="1.0",
+                    status="archived",
+                ),
+            ),
+        )
+
+    assert skill_path.read_text(encoding="utf-8") == skill.skill_md
+    assert sorted(path.name for path in skill_path.parent.iterdir()) == ["skill.md"]
+
+
+def test_skill_service_preserves_skill_file_on_delete_commit_failure(tmp_path: Path):
+    skill = FakeSkill(
+        id=uuid4(),
+        name="payment",
+        description="Old payment rules",
+        domain="payment",
+        skill_md="""---
+name: payment
+description: Old payment rules
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+
+Use this skill for legacy payment checks.
+""",
+        version="1.0",
+        status="active",
+    )
+    repository = FakeSkillRepository([skill], fail_commits=1)
+    service = build_service(tmp_path, repository)
+
+    skill_path = tmp_path / "skills" / "payment" / "skill.md"
+    skill_path.parent.mkdir(parents=True, exist_ok=True)
+    skill_path.write_text(skill.skill_md, encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="database commit failed"):
+        asyncio.run(service.delete_skill(skill.id))
+
+    assert skill_path.exists()
+    assert skill_path.read_text(encoding="utf-8") == skill.skill_md
 
 
 def test_skill_service_uses_markdown_metadata_when_create_includes_skill_md(tmp_path: Path):
@@ -247,3 +391,94 @@ def test_skill_service_lists_newest_first(tmp_path: Path):
     skills = asyncio.run(service.list_skills())
 
     assert [skill.name for skill in skills] == ["refund", "order"]
+
+
+def test_skill_service_bootstrap_deletes_stale_rows(tmp_path: Path):
+    orphan = FakeSkill(
+        id=uuid4(),
+        name="orphan",
+        description="Orphan skill",
+        domain="ops",
+        skill_md="""---
+name: orphan
+description: Orphan skill
+domain: ops
+version: 1.0
+status: active
+---
+
+# Orphan
+""",
+        version="1.0",
+        status="active",
+    )
+    repository = FakeSkillRepository([orphan])
+    service = build_service(tmp_path, repository)
+    service.skill_root.mkdir(parents=True, exist_ok=True)
+
+    asyncio.run(service.bootstrap_skill_library())
+
+    assert repository.items == {}
+
+
+def test_skill_service_bootstrap_rejects_duplicate_skill_names(tmp_path: Path):
+    skill_root = tmp_path / "skills"
+    payment_dir = skill_root / "payment"
+    payment_variant_dir = skill_root / "payment-"
+    payment_dir.mkdir(parents=True, exist_ok=True)
+    payment_variant_dir.mkdir(parents=True, exist_ok=True)
+    payment_dir.joinpath("skill.md").write_text(
+        """---
+name: payment
+description: Payment skill
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+        """,
+        encoding="utf-8",
+    )
+    payment_variant_dir.joinpath("skill.md").write_text(
+        """---
+name: payment
+description: Duplicate payment skill
+domain: refund
+version: 1.0
+status: active
+---
+
+# Refund
+""",
+        encoding="utf-8",
+    )
+
+    service = build_service(tmp_path)
+
+    with pytest.raises(SkillMarkdownError, match="duplicate skill name"):
+        asyncio.run(service.bootstrap_skill_library())
+
+
+def test_skill_service_bootstrap_rejects_folder_name_mismatch(tmp_path: Path):
+    skill_root = tmp_path / "skills"
+    mismatch_dir = skill_root / "qa-rules"
+    mismatch_dir.mkdir(parents=True, exist_ok=True)
+    mismatch_dir.joinpath("skill.md").write_text(
+        """---
+name: payment
+description: Payment skill
+domain: payment
+version: 1.0
+status: active
+---
+
+# Payment
+""",
+        encoding="utf-8",
+    )
+
+    service = build_service(tmp_path)
+
+    with pytest.raises(SkillMarkdownError, match="folder name must match"):
+        asyncio.run(service.bootstrap_skill_library())
