@@ -1,5 +1,5 @@
 # AI QA Platform
-
+# note: this is a draft version, the newest version pending to release
 AI QA Platform is an AI-native quality engineering portal that helps QA teams turn requirement documents into structured requirement analysis, test strategies, test cases, automation-ready assets, and reports.
 
 The current MVP follows a Dify-first architecture: Dify workflows handle knowledge-heavy AI reasoning such as requirement analysis and test case generation, while the FastAPI backend owns orchestration, validation, persistence, and system integration. The execution-heavy agent layer is designed to evolve toward LangGraph for automation, execution, regression, and release workflows.
